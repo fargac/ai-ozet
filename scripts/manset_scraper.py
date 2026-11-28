@@ -34,7 +34,7 @@ GAZETELER = [
     {"id": "manset_turkiye",      "name": "Türkiye",       "slug": "turkiye",        "link": "https://www.turkiyegazetesi.com.tr"},
     {"id": "manset_yeni_akit",    "name": "Yeni Akit",     "slug": "yeni-akit",      "link": "https://www.yeniakit.com.tr"},
     {"id": "manset_yeni_birlik",  "name": "Yeni Birlik",   "slug": "yeni-birlik",    "link": "https://www.gazetebirlik.com"},
-    {"id": "manset_yeni_cag",     "name": "Yeniçağ",       "slug": "yenicag",        "link": "https://www.yenicaggazetesi.com.tr"},
+    {"id": "manset_yeni_cag",     "name": "Yeniçağ",       "slug": "yenicag",        "link": "https://www.yenicaggazetesi.com/"},
     {"id": "manset_yeni_safak",   "name": "Yeni Şafak",    "slug": "yeni-safak",     "link": "https://www.yenisafak.com"},
     {"id": "manset_fotomac",      "name": "Fotomaç",       "slug": "fotomac",        "link": "https://www.fotomac.com.tr"},
     {"id": "manset_fanatik",      "name": "Fanatik",       "slug": "fanatik",        "link": "https://www.fanatik.com.tr"},
