@@ -1,11 +1,15 @@
 import os
+import sys
 import json
 import feedparser
 import time
 import tempfile
 import subprocess
 import socket
+import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from dateutil import parser as date_parser
 from google import genai
 from pydantic import BaseModel, Field
@@ -13,19 +17,39 @@ from typing import Optional, List
 from bs4 import BeautifulSoup
 from rapidfuzz import fuzz
 from google.cloud import texttospeech
-import re
 import imageio_ffmpeg
 
-# 🔥 YENİ (BEST PRACTICE): Global zaman aşımı (timeout) ayarı. 
-# Herhangi bir haber sitesi veya ağ isteği 15 saniyede cevap vermezse bağlantıyı zorla koparır.
+# Global zaman aşımı: herhangi bir ağ isteği 15 sn'de cevap vermezse bağlantı kopar.
 socket.setdefaulttimeout(15)
 
 # 🛡️ ANTI-BAN (ENGEL ÖNLEYİCİ) KİMLİK
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 feedparser.USER_AGENT = USER_AGENT
 
-# Bir maddenin listede en fazla ne kadar süre kalabileceği (saat).
+TR_TZ = timezone(timedelta(hours=3))
+
+# Bir maddenin güncellenmeden listede en fazla ne kadar kalabileceği (saat).
+# Süre, maddenin SON GÜNCELLENME zamanına (last_updated) göre hesaplanır.
 STALE_ITEM_MAX_AGE_HOURS = 16
+
+# Liste boyutu sınırları
+MIN_ITEMS = 4
+MAX_ITEMS = 6
+
+# 5 Katmanlı Ücretsiz Kota Yedekleme Zinciri (Standart 20 RPD x3 + Lite 500 RPD x2)
+MODEL_FALLBACK_CHAIN = [
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-2.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+]
+
+QUOTA_MARKERS = ("429", "RESOURCE_EXHAUSTED")
+RETRYABLE_MARKERS = QUOTA_MARKERS + ("503", "UNAVAILABLE", "404", "NOT_FOUND")
+
+# Chirp 3 HD istek başına ~5000 bayt sınırı var; güvenli pay bırakıyoruz.
+TTS_MAX_BYTES = 4500
 
 SOURCES = [
     {"name": "CNN Türk",     "url": "https://www.cnnturk.com/feed/rss/all/news"},
@@ -41,6 +65,11 @@ SOURCES = [
     {"name": "Ekonomim",     "url": "https://www.ekonomim.com/rss"}
 ]
 
+
+class QuotaExhaustedError(Exception):
+    """Zincirdeki TÜM modeller kota nedeniyle başarısız oldu; yeniden denemek anlamsız."""
+
+
 # Yapay Zeka Çıktı Şemaları (Type-Safe Yapı)
 class NewsItem(BaseModel):
     title: str = Field(description="Vurucu Kısa Başlık. Maksimum 6 kelime.")
@@ -53,46 +82,120 @@ class SummaryResponse(BaseModel):
     sources_used: Optional[str] = Field(default=None, description="Kullanılan kaynaklar. Örn: 'CNN Türk • Sözcü'")
 
 
+# ----------------------------------------------------------------------------
+# Yardımcılar
+# ----------------------------------------------------------------------------
+def get_output_dir():
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'cdn_data', 'summaries'
+    )
+
+
+def atomic_write_json(path, payload, **dump_kwargs):
+    """Yazma sırasında kesilirse bozuk JSON kalmasın diye tmp + os.replace."""
+    directory = os.path.dirname(path)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, **dump_kwargs)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def normalize_link(link):
+    """utm_*, fbclid vb. takip parametrelerini ve fragment'ı temizler."""
+    link = (link or "").strip()
+    if not link:
+        return ""
+    try:
+        parts = urlsplit(link)
+        query = [
+            (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if not (k.lower().startswith("utm_") or k.lower() in ("fbclid", "gclid", "ref", "source"))
+        ]
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+    except Exception:
+        return link
+
+
+# ----------------------------------------------------------------------------
+# Haber toplama
+# ----------------------------------------------------------------------------
+def fetch_source(source, today_start):
+    items = []
+    try:
+        feed = feedparser.parse(source['url'])
+
+        status = getattr(feed, "status", None)
+        if status and status >= 400:
+            print(f"⚠️ {source['name']} HTTP {status} döndürdü.")
+        if getattr(feed, "bozo", False) and not feed.entries:
+            print(f"⚠️ {source['name']} feed'i okunamadı: {getattr(feed, 'bozo_exception', '')}")
+    except Exception as e:
+        print(f"❌ {source['name']} okunurken hata (Atlandı): {e}")
+        return items
+
+    for entry in feed.entries:
+        # Hata tek bir girdiyi etkiler, kaynağın geri kalanı kaybolmaz.
+        try:
+            title = (entry.get('title') or '').strip()
+            if not title:
+                continue
+
+            raw_date = entry.get('published') or entry.get('updated') or entry.get('pubDate')
+            if not raw_date:
+                continue
+            pub_date = date_parser.parse(raw_date)
+            if pub_date.tzinfo is None:
+                # Türk sitelerinin feed'leri çoğunlukla yerel saatle yayınlar.
+                pub_date = pub_date.replace(tzinfo=TR_TZ)
+            if pub_date < today_start:
+                continue
+
+            link = normalize_link(entry.get('link') or entry.get('id') or '')
+            if not link:
+                continue
+
+            raw_desc = entry.get('summary', entry.get('description', ''))
+            clean_desc = BeautifulSoup(raw_desc, "html.parser").get_text(separator=' ', strip=True)[:300]
+
+            items.append({
+                "source": source['name'],
+                "title": title,
+                "desc": clean_desc,
+                "link": link
+            })
+        except Exception as e:
+            print(f"⚠️ {source['name']} girdisi atlandı: {e}")
+            continue
+    return items
+
+
 def get_todays_news():
-    today_news_list = []
-    tr_tz = timezone(timedelta(hours=3))
-    now_tr = datetime.now(tr_tz)
+    now_tr = datetime.now(TR_TZ)
     today_start = now_tr - timedelta(hours=24)
 
     print(f"🔎 {now_tr.strftime('%d.%m.%Y %H:%M')} itibarıyla son 24 saatin haberleri taranıyor...")
 
-    for source in SOURCES:
-        try:
-            feed = feedparser.parse(source['url'])
-            for entry in feed.entries:
-                pub_date = date_parser.parse(entry.get('published', entry.get('pubDate', '')))
-                if pub_date.tzinfo is None:
-                    pub_date = pub_date.replace(tzinfo=timezone.utc)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda s: fetch_source(s, today_start), SOURCES))
 
-                if pub_date >= today_start:
-                    raw_desc = entry.get('summary', entry.get('description', ''))
-                    clean_desc = BeautifulSoup(raw_desc, "html.parser").get_text(separator=' ', strip=True)
-                    clean_desc = clean_desc[:300]
-                    link = entry.get('link', entry.get('id', '')).strip()
-
-                    today_news_list.append({
-                        "source": source['name'],
-                        "title": entry.title,
-                        "desc": clean_desc,
-                        "link": link
-                    })
-        except Exception as e:
-            # Zaman aşımı veya sunucu hatası olursa buraya düşer, işlemi durdurmaz
-            print(f"❌ {source['name']} okunurken hata (Atlandı): {e}")
-
-    return today_news_list
+    news, seen = [], set()
+    for source_items in results:
+        for n in source_items:
+            if n['link'] in seen:
+                continue
+            seen.add(n['link'])
+            news.append(n)
+    return news
 
 
 def get_previous_summary():
-    local_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        'cdn_data', 'summaries', 'hourly_latest.json'
-    )
+    local_path = os.path.join(get_output_dir(), 'hourly_latest.json')
     if os.path.exists(local_path):
         try:
             with open(local_path, 'r', encoding='utf-8') as f:
@@ -103,75 +206,106 @@ def get_previous_summary():
 
 
 def get_seen_links_cache():
-    local_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        'cdn_data', 'summaries', 'seen_links_cache.json'
-    )
+    local_path = os.path.join(get_output_dir(), 'seen_links_cache.json')
     if os.path.exists(local_path):
         try:
             with open(local_path, 'r', encoding='utf-8') as f:
-                return json.load(f).get("seen_links", [])
+                links = json.load(f).get("seen_links", [])
+            # Eski (ham) linkleri normalize et: ilk çalıştırmada büyük delta oluşmasın,
+            # ve cache dosyası bir sonraki kayıtta kalıcı olarak temizlenmiş olsun.
+            return list(dict.fromkeys(l for l in (normalize_link(x) for x in links) if l))
         except Exception as e:
             print(f"⚠️ Lokal link cache okunamadı: {e}")
     return []
 
 
+# ----------------------------------------------------------------------------
+# Gündem yönetimi
+# ----------------------------------------------------------------------------
 def expire_stale_items(previous_summary_data, max_age_hours=STALE_ITEM_MAX_AGE_HOURS):
+    """Güncellenmeden max_age_hours'tan uzun süre kalan maddeleri düşürür.
+    Döndürür: (veri, düşürülen_madde_sayısı)"""
     if not previous_summary_data or "items" not in previous_summary_data:
-        return previous_summary_data
+        return previous_summary_data, 0
 
-    now = datetime.now(timezone(timedelta(hours=3)))
+    now = datetime.now(TR_TZ)
     fresh_items = []
     expired_count = 0
 
     for item in previous_summary_data["items"]:
-        first_seen = item.get("first_seen")
-        if first_seen:
+        # Son güncelleme zamanı yoksa (eski format) first_seen'e düş.
+        ref_time = item.get("last_updated") or item.get("first_seen")
+        if ref_time:
             try:
-                seen_at = date_parser.parse(first_seen)
-                age = now - seen_at
-                if age > timedelta(hours=max_age_hours):
+                ref_dt = date_parser.parse(ref_time)
+                if ref_dt.tzinfo is None:
+                    ref_dt = ref_dt.replace(tzinfo=TR_TZ)
+                if now - ref_dt > timedelta(hours=max_age_hours):
                     expired_count += 1
                     continue
             except Exception:
-                pass 
+                pass
         fresh_items.append(item)
 
     if expired_count:
-        print(f"🗑️ {expired_count} bayat madde ({max_age_hours} saatten eski, güncellenmemiş) gündemden düşürüldü.")
+        print(f"🗑️ {expired_count} bayat madde ({max_age_hours} saatten uzun süredir güncellenmemiş) gündemden düşürüldü.")
 
     previous_summary_data["items"] = fresh_items
-    return previous_summary_data
+    return previous_summary_data, expired_count
 
 
 def track_first_seen(summary_items, previous_summary_data, now_iso):
-    prev_first_seen = {}
+    """first_seen (ilk görülme) ve last_updated (son anlamlı değişiklik) alanlarını yönetir."""
+    prev_by_title = {}
     if previous_summary_data and "items" in previous_summary_data:
-        for item in previous_summary_data["items"]:
-            if item.get("title") and item.get("first_seen"):
-                prev_first_seen[item["title"]] = item["first_seen"]
+        for i in previous_summary_data["items"]:
+            if i.get("title"):
+                prev_by_title[i["title"]] = i
 
     for item in summary_items:
-        title = item.get("title")
-        item["first_seen"] = prev_first_seen.get(title, now_iso)
+        prev = prev_by_title.get(item.get("title"))
+        item["first_seen"] = prev["first_seen"] if prev and prev.get("first_seen") else now_iso
+
+        changed = (not prev) or prev.get("desc") != item.get("desc")
+        if changed:
+            item["last_updated"] = now_iso
+        else:
+            item["last_updated"] = prev.get("last_updated") or item["first_seen"]
 
     return summary_items
 
 
-def generate_ai_summary(new_news_data, previous_summary_data=None, use_fallback=False):
-    main_model = 'gemini-3.5-flash'
-    fallback_model = 'gemini-2.5-flash'
-
-    model_name = fallback_model if use_fallback else main_model
-
-    print(f"🤖 Yapay zeka modeli '{model_name}' ile {len(new_news_data)} yeni haber değerlendiriliyor...")
-
+# ----------------------------------------------------------------------------
+# Yapay zeka
+# ----------------------------------------------------------------------------
+def generate_ai_summary(new_news_data, previous_summary_data=None):
     news_text = "\n".join([f"- [{n['source']}] {n['title']} (Detay: {n['desc']})" for n in new_news_data])
 
+    prev_items = []
+    if previous_summary_data and previous_summary_data.get("items"):
+        # Modele yalnızca gerekli alanları ver (token tasarrufu + karışıklık önleme).
+        prev_items = [
+            {
+                "title": i.get("title"),
+                "desc": i.get("desc"),
+                "source_titles": i.get("source_titles", []),
+            }
+            for i in previous_summary_data["items"]
+        ]
+
     prev_context = ""
-    if previous_summary_data and "items" in previous_summary_data:
-        prev_text = json.dumps(previous_summary_data["items"], ensure_ascii=False, indent=2)
+    if prev_items:
+        prev_text = json.dumps(prev_items, ensure_ascii=False, indent=2)
         prev_context = f"\nBİR ÖNCEKİ SAATİN ÖZETİ (MEVCUT GÜNDEM):\n{prev_text}\n"
+
+    # Mevcut liste yetersizse modeli has_changes=true'ya zorla.
+    shortage_note = ""
+    if len(prev_items) < MIN_ITEMS:
+        shortage_note = (
+            f"\nÖNEMLİ: Mevcut gündemde yalnızca {len(prev_items)} madde var "
+            f"(minimum {MIN_ITEMS} gerekli). Bu nedenle has_changes=true döndürmek ZORUNDASIN "
+            f"ve Delta Havuzu'ndaki en önemli gelişmelerle listeyi {MIN_ITEMS}-{MAX_ITEMS} maddeye tamamlamalısın.\n"
+        )
 
     prompt = f"""
 Sen Gezo Gündem uygulamasının Kıdemli Genel Yayın Yönetmenisin.
@@ -181,13 +315,8 @@ Aşağıda SON GÜNCELLEMEDEN BU YANA sisteme düşmüş olan SADECE YENİ HABER
 
 Aşağıda ise sistemde kayıtlı olan MEVCUT GÜNDEM bulunuyor (Bu veri, önceki çalıştırmada üretilmiş JSON'daki `detailed_summary` listesidir):
 {prev_context}
-
+{shortage_note}
 GÖREVİN VE EDİTORYAL KURALLAR:
-0. BOŞ DELTA KONTROLÜ:
-Eğer Delta Havuzu boşsa doğrudan:
-{{"has_changes": false}}
-JSON'unu döndür ve işlemi bitir.
-
 1. KESİN ÇIKTI FORMATI:
 Yanıtın SADECE VE SADECE geçerli bir JSON olmalıdır.
 - Markdown (```json) kullanma.
@@ -234,8 +363,8 @@ Bir olay için listede yalnızca BİR madde bulunmalıdır.
 7. LİSTE BOYUTU:
 Bu kural yalnızca `has_changes=true` olduğunda oluşturulan `detailed_summary` için geçerlidir.
 Nihai liste:
-- en az 4,
-- en fazla 6 maddeden oluşmalıdır.
+- en az {MIN_ITEMS},
+- en fazla {MAX_ITEMS} maddeden oluşmalıdır.
 
 8. KIYASLAMA VE STABİLİTE:
 Yeni bir olay, mevcut listedeki en düşük öncelikli olaydan DAHA ÖNEMLİ DEĞİLSE listeye eklenmeyecektir.
@@ -263,23 +392,58 @@ JSON'unu döndür.
 Eğer `has_changes=false` ise başka hiçbir alan döndürme.
 """
 
-    client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-    try:
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=genai.types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=SummaryResponse
+    client = genai.Client(
+        api_key=os.environ.get("GEMINI_API_KEY"),
+        http_options={'api_version': 'v1beta'}
+    )
+
+    last_error = None
+    failures = 0
+    quota_failures = 0
+
+    for model_name in MODEL_FALLBACK_CHAIN:
+        try:
+            print(f"🤖 Yapay zeka modeli '{model_name}' ile {len(new_news_data)} yeni haber değerlendiriliyor...")
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=genai.types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=SummaryResponse
+                )
             )
-        )
-        return json.loads(response.text)
-    except Exception as e:
-        error_str = str(e)
-        if not use_fallback and ("429" in error_str or "RESOURCE_EXHAUSTED" in error_str or "503" in error_str or "UNAVAILABLE" in error_str):
-            print(f"⚠️ {model_name} kotası doldu! {fallback_model} modeline geçiliyor...")
-            return generate_ai_summary(new_news_data, previous_summary_data, use_fallback=True)
-        raise e
+
+            data = None
+            parsed = getattr(response, "parsed", None)
+            if isinstance(parsed, SummaryResponse):
+                data = parsed.model_dump(exclude_none=True)
+            elif response.text:
+                data = json.loads(response.text)
+
+            if data is None:
+                # Güvenlik filtresi vb. nedeniyle boş yanıt: sıradaki modeli dene.
+                failures += 1
+                last_error = ValueError(f"{model_name} boş/engellenmiş yanıt döndürdü.")
+                print(f"⚠️ {model_name} boş yanıt döndürdü. Sıradaki modele geçiliyor...")
+                continue
+
+            return data
+
+        except Exception as e:
+            last_error = e
+            error_str = str(e)
+            if any(code in error_str for code in RETRYABLE_MARKERS):
+                failures += 1
+                if any(code in error_str for code in QUOTA_MARKERS):
+                    quota_failures += 1
+                print(f"⚠️ {model_name} başarısız ({error_str[:120]}...). Sıradaki modele geçiliyor...")
+                continue
+            raise
+
+    if failures and quota_failures == failures == len(MODEL_FALLBACK_CHAIN):
+        raise QuotaExhaustedError("Tüm modellerin kotası dolu.")
+
+    raise last_error
 
 
 def resolve_is_new_hybrid(summary_data, raw_news, previous_summary_data):
@@ -295,18 +459,20 @@ def resolve_is_new_hybrid(summary_data, raw_news, previous_summary_data):
     if previous_summary_data and "items" in previous_summary_data:
         for item in previous_summary_data["items"]:
             for l in item.get("source_links", []):
-                if l: prev_links.add(l)
+                if l:
+                    prev_links.add(l)
 
-            p_title = item.get("title", "").strip().lower()
-            p_desc = item.get("desc", "").strip().lower()
+            p_title = (item.get("title") or "").strip().lower()
+            p_desc = (item.get("desc") or "").strip().lower()
             prev_texts.append(f"{p_title} {p_desc}")
 
-    for item in summary_data.get("detailed_summary", []):
-        if not item: continue
+    for item in summary_data.get("detailed_summary") or []:
+        if not item:
+            continue
 
         raw_titles = item.get("source_titles", [])
         item["source_titles"] = list(dict.fromkeys(raw_titles))[-10:]
-        source_titles = item.get("source_titles", [])
+        source_titles = item["source_titles"]
         source_links = []
 
         for t in source_titles:
@@ -319,25 +485,24 @@ def resolve_is_new_hybrid(summary_data, raw_news, previous_summary_data):
             if best_score >= 90:
                 source_links.append(best_link)
 
-        item["source_links"] = list(set(source_links))
+        # set() yerine dict.fromkeys: çıktı sırası deterministik kalır.
+        item["source_links"] = list(dict.fromkeys(source_links))
 
         is_new_layer1 = True
-        if item["source_links"]:
-            if any(l in prev_links for l in item["source_links"]):
-                is_new_layer1 = False
+        if item["source_links"] and any(l in prev_links for l in item["source_links"]):
+            is_new_layer1 = False
 
         if not is_new_layer1:
             item["is_new"] = False
             continue
 
-        c_title = item.get("title", "").strip().lower()
-        c_desc = item.get("desc", "").strip().lower()
+        c_title = (item.get("title") or "").strip().lower()
+        c_desc = (item.get("desc") or "").strip().lower()
         current_text = f"{c_title} {c_desc}"
 
         is_new_layer2 = True
         for p_text in prev_texts:
-            score = fuzz.token_set_ratio(current_text, p_text)
-            if score > 75:
+            if fuzz.token_set_ratio(current_text, p_text) > 75:
                 is_new_layer2 = False
                 break
 
@@ -346,6 +511,9 @@ def resolve_is_new_hybrid(summary_data, raw_news, previous_summary_data):
     return summary_data
 
 
+# ----------------------------------------------------------------------------
+# Ses (TTS)
+# ----------------------------------------------------------------------------
 def reencode_cbr(audio_bytes: bytes) -> bytes:
     ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -354,79 +522,138 @@ def reencode_cbr(audio_bytes: bytes) -> bytes:
         tmp_in.write(audio_bytes)
         tmp_in.flush()
 
-        # 🔥 YENİ (BEST PRACTICE): FFmpeg kilitlenmesini engellemek için timeout eklendi
+        # FFmpeg kilitlenmesini engellemek için timeout
         subprocess.run([
             ffmpeg_path, "-y", "-i", tmp_in.name,
             "-c:a", "libmp3lame",
             "-b:a", "48k",
-            "-ac", "1",    
+            "-ac", "1",
             "-ar", "24000",
             tmp_out.name
-        ], check=True, capture_output=True, timeout=30) 
+        ], check=True, capture_output=True, timeout=30)
 
         tmp_out.seek(0)
         return tmp_out.read()
 
 
+def tr_capitalize(word):
+    """Türkçe'ye uygun 'KIRIKKALE' -> 'Kırıkkale', 'TÜRKİYE' -> 'Türkiye'."""
+    lower = word.replace('İ', 'i').replace('I', 'ı').lower()
+    first = {'i': 'İ', 'ı': 'I'}.get(lower[0], lower[0].upper())
+    return first + lower[1:]
+
+
+def fix_allcaps(match):
+    word = match.group(0)
+    return tr_capitalize(word) if len(word) >= 5 else word
+
+
+def clean_tts_text(text):
+    # Büyük harf düzeltmesi, kesme işareti silinmeden ÖNCE yapılmalı:
+    # "İSTANBUL'da" -> "İstanbul'da" -> "İstanbulda"
+    text = re.sub(r'\b[A-ZÇÖĞÜŞİ]{2,}\b', fix_allcaps, text)
+    text = text.replace("'", "").replace("’", "").replace('"', '')
+    text = re.sub(r'([A-Za-zÇÖĞÜŞİçöğüşı]+)-(\d+)', r'\1 \2', text)
+    return text
+
+
+def build_tts_chunks(summary_items, max_bytes=TTS_MAX_BYTES):
+    """Metni madde sınırlarından bölerek her parçayı bayt limitinin altında tutar."""
+    segments = [clean_tts_text(f"{item['title']}. {item['desc']} .... ") for item in summary_items]
+    segments.append(clean_tts_text("Şimdilik gelişmeler bu kadar, gezo gündemi dinlediğiniz için teşekkürler."))
+
+    chunks, current = [], ""
+    for seg in segments:
+        if current and len((current + seg).encode("utf-8")) > max_bytes:
+            chunks.append(current)
+            current = ""
+        current += seg
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def synthesize_voice(client, voice_name, chunks, max_attempts=3):
+    """Tek bir sesi sentezler; geçici ağ hatalarına karşı yerel retry yapar (Gemini kotası yakmaz)."""
+    voice = texttospeech.VoiceSelectionParams(language_code="tr-TR", name=voice_name)
+    audio_config = texttospeech.AudioConfig(
+        audio_encoding=texttospeech.AudioEncoding.MP3,
+        speaking_rate=1.0
+    )
+
+    last_error = None
+    for attempt in range(max_attempts):
+        try:
+            audio_bytes = b""
+            for chunk in chunks:
+                response = client.synthesize_speech(
+                    input=texttospeech.SynthesisInput(text=chunk),
+                    voice=voice,
+                    audio_config=audio_config
+                )
+                audio_bytes += response.audio_content
+            return reencode_cbr(audio_bytes)
+        except Exception as e:
+            last_error = e
+            print(f"⚠️ {voice_name} sentez denemesi {attempt + 1}/{max_attempts} başarısız: {e}")
+            if attempt < max_attempts - 1:
+                time.sleep(5 * (attempt + 1))
+
+    raise RuntimeError(f"TTS oluşturulamadı ({voice_name}): {last_error}")
+
+
 def generate_tts_audio(summary_items, output_dir):
+    """
+    Her iki ses de başarıyla üretilirse dosyaları (neredeyse) atomik olarak değiştirir.
+    Herhangi biri başarısız olursa RuntimeError fırlatır ve MEVCUT mp3'lere DOKUNMAZ;
+    böylece yayındaki eski JSON ile eski ses birbiriyle uyumlu kalır.
+    """
     if not summary_items:
         return
 
     print("🎙️ Sesli özetler (MP3) oluşturuluyor...")
 
-    text_to_read = ""
-    for item in summary_items:
-        text_to_read += f"{item['title']}. {item['desc']} .... "
-    text_to_read += "Şimdilik gelişmeler bu kadar,gezo gündemi dinlediğiniz için teşekkürler."
-    text_to_read = text_to_read.replace("'", "").replace("’", "").replace('"', '')
-    text_to_read = re.sub(r'([A-Za-zÇÖĞÜŞİçöğüşı]+)-(\d+)', r'\1 \2', text_to_read)
-
-    def fix_allcaps(match):
-        word = match.group(0)
-        return word.capitalize() if len(word) >= 5 else word
-
-    text_to_read = re.sub(r'\b[A-ZÇÖĞÜŞİ]{2,}\b', fix_allcaps, text_to_read)
-    try:
-        client = texttospeech.TextToSpeechClient()
-    except Exception as e:
-        print(f"⚠️ TTS İstemcisi başlatılamadı (GCP Kimlik bilgileri eksik olabilir): {e}")
-        return
-
-    synthesis_input = texttospeech.SynthesisInput(text=text_to_read)
-
-    # 🔥 GÜNCELLENDİ: Google Cloud'un en iyi TTS ailesi olan Chirp 3 HD'ye geçildi.
-    # Charon: derin/otoriter (erkek) — Kore: nötr/bilgilendirici (kadın), ikisi de haber
-    # okuma tonuna uygun olacak şekilde Google tarafından tasarlanmış sesler.
     voice_profiles = {
+        # Charon: derin/otoriter (erkek) — Kore: nötr/bilgilendirici (kadın)
         "summary_male.mp3": "tr-TR-Chirp3-HD-Charon",
         "summary_female.mp3": "tr-TR-Chirp3-HD-Kore"
     }
 
-    for filename, voice_name in voice_profiles.items():
-        try:
-            voice = texttospeech.VoiceSelectionParams(
-                language_code="tr-TR",
-                name=voice_name
-            )
+    chunks = build_tts_chunks(summary_items)
 
-            audio_config = texttospeech.AudioConfig(
-                audio_encoding=texttospeech.AudioEncoding.MP3,
-                speaking_rate=1.0
-            )
+    try:
+        client = texttospeech.TextToSpeechClient()
+    except Exception as e:
+        raise RuntimeError(f"TTS İstemcisi başlatılamadı (GCP kimlik bilgileri eksik olabilir): {e}")
 
-            response = client.synthesize_speech(
-                input=synthesis_input, voice=voice, audio_config=audio_config
-            )
+    # 1) Önce ikisini de bellekte üret; biri patlarsa diske hiçbir şey yazılmaz.
+    rendered = {
+        filename: synthesize_voice(client, voice_name, chunks)
+        for filename, voice_name in voice_profiles.items()
+    }
 
-            file_path = os.path.join(output_dir, filename)
-            with open(file_path, "wb") as out:
-                out.write(reencode_cbr(response.audio_content))
-            print(f"✅ Ses dosyası kaydedildi: {file_path}")
+    # 2) İkisi de hazır: tmp'ye yaz, sonra yer değiştir.
+    tmp_paths = {}
+    try:
+        for filename, data in rendered.items():
+            tmp_path = os.path.join(output_dir, filename) + ".tmp"
+            with open(tmp_path, "wb") as out:
+                out.write(data)
+            tmp_paths[filename] = tmp_path
+        for filename, tmp_path in tmp_paths.items():
+            final_path = os.path.join(output_dir, filename)
+            os.replace(tmp_path, final_path)
+            print(f"✅ Ses dosyası kaydedildi: {final_path}")
+    finally:
+        for tmp_path in tmp_paths.values():
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
 
-        except Exception as e:
-            print(f"❌ {voice_name} için ses oluşturulurken hata: {e}")
 
-# 🔥 YENİ: Sabit yayın saatleri — gerçek çalışma zamanından bağımsız
+# ----------------------------------------------------------------------------
+# Yayın saati / kayıt
+# ----------------------------------------------------------------------------
+# Sabit yayın saatleri — gerçek çalışma zamanından bağımsız
 SLOT_HOURS_TR = [9, 14, 21]
 TRIGGER_GRACE_MINUTES = 10  # Cron 55. dakikada tetiklendiği için ileri kaydırma payı
 
@@ -451,15 +678,12 @@ def get_edition_slot(now_tr: datetime) -> str:
     chosen = max(candidates)
     return chosen.strftime("%H:%M")
 
+
 def save_to_cdn(summary_data, scanned_count, all_raw_news, previous_seen_links):
-    output_dir = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        'cdn_data', 'summaries'
-    )
+    output_dir = get_output_dir()
     os.makedirs(output_dir, exist_ok=True)
 
-    tr_tz = timezone(timedelta(hours=3))
-    now_tr = datetime.now(tr_tz)
+    now_tr = datetime.now(TR_TZ)
     yesterday_tr = now_tr - timedelta(hours=24)
     doc_id = now_tr.strftime("%Y-%m-%d_%H-%M")
 
@@ -477,20 +701,31 @@ def save_to_cdn(summary_data, scanned_count, all_raw_news, previous_seen_links):
     }
 
     latest_path = os.path.join(output_dir, "hourly_latest.json")
-    with open(latest_path, 'w', encoding='utf-8') as f:
-        json.dump(cdn_payload, f, ensure_ascii=False, separators=(',', ':'))
+    atomic_write_json(latest_path, cdn_payload, separators=(',', ':'))
     print(f"📦 Özet dosyası güncellendi: {latest_path}")
 
-    combined_links = previous_seen_links + [n['link'] for n in all_raw_news]
-    updated_seen_links = list(dict.fromkeys(combined_links))[-2000:]
+    # En yeni 2000 linki tut: tekrar görülen eski linkler "yeni" konuma taşınır,
+    # böylece hâlâ feed'de olan linkler kırpmada kaybolmaz.
+    combined = [l for l in previous_seen_links if l] + [n['link'] for n in all_raw_news if n.get('link')]
+    deduped_newest_first = list(dict.fromkeys(reversed(combined)))[:2000]
+    updated_seen_links = list(reversed(deduped_newest_first))
 
     cache_path = os.path.join(output_dir, "seen_links_cache.json")
-    with open(cache_path, 'w', encoding='utf-8') as f:
-        json.dump({"seen_links": updated_seen_links}, f, ensure_ascii=False)
+    atomic_write_json(cache_path, {"seen_links": updated_seen_links})
     print(f"🗄️ Link cache dosyası güncellendi (Toplam Link: {len(updated_seen_links)})")
 
     with open(os.path.join(output_dir, ".upload_ready"), 'w') as f:
         f.write("ready")
+
+
+# ----------------------------------------------------------------------------
+# Ana akış
+# ----------------------------------------------------------------------------
+def validate_items(items):
+    items = [i for i in (items or []) if i]
+    if not MIN_ITEMS <= len(items) <= MAX_ITEMS:
+        raise ValueError(f"Geçersiz madde sayısı: {len(items)} (beklenen {MIN_ITEMS}-{MAX_ITEMS})")
+    return items
 
 
 if __name__ == "__main__":
@@ -498,7 +733,7 @@ if __name__ == "__main__":
 
     if len(raw_news) == 0:
         print("⚠️ Haber bulunamadı, işlem durduruldu.")
-        exit(0)
+        sys.exit(0)
 
     total_scanned = len(raw_news)
 
@@ -511,51 +746,77 @@ if __name__ == "__main__":
 
     if len(new_unseen_news) == 0:
         print("🛑 Gündeme düşen YENİ hiçbir haber yok. Erken çıkış yapılıyor (Sıfır LLM maliyeti).")
-        exit(0)
+        sys.exit(0)
 
     prev_summary = get_previous_summary()
-    prev_summary = expire_stale_items(prev_summary)
+    prev_summary, expired_count = expire_stale_items(prev_summary)
 
+    output_dir = get_output_dir()
     last_error = None
-    tr_tz = timezone(timedelta(hours=3))
+    summary = None  # LLM sonucu denemeler arasında saklanır: TTS hatası Gemini kotası yakmasın.
 
     for deneme in range(4):
         try:
             print(f"🔄 Deneme {deneme + 1}/4...")
-            summary = generate_ai_summary(new_unseen_news, prev_summary)
+            if summary is None:
+                summary = generate_ai_summary(new_unseen_news, prev_summary)
+            else:
+                print("♻️ Önceki LLM sonucu yeniden kullanılıyor (yalnızca başarısız adımlar tekrarlanıyor).")
+
+            prev_items = (prev_summary or {}).get("items", []) or []
 
             if summary.get("has_changes") is False:
+                if len(prev_items) < MIN_ITEMS:
+                    # Mevcut gündem yetersizken "değişiklik yok" geçerli bir cevap değil.
+                    summary = None  # LLM'e yeniden sorulsun
+                    raise ValueError(
+                        f"Model has_changes=false döndürdü ama mevcut liste yetersiz ({len(prev_items)} madde)."
+                    )
+
                 print("🛑 Yeni haberler var ama gündemi değiştirecek kadar önemli değil. Sadece cache güncelleniyor.")
 
-                fallback_items = prev_summary.get("items", []) if prev_summary else []
-                for item in fallback_items:
+                for item in prev_items:
                     item["is_new"] = False
 
                 fallback_summary_data = {
-                    "detailed_summary": fallback_items,
-                    "sources_used": prev_summary.get("sources", "") if prev_summary else ""
+                    "detailed_summary": prev_items,
+                    "sources_used": (prev_summary or {}).get("sources", "")
                 }
+
+                # Bayat maddeler düştüyse JSON değişti; ses de yeniden üretilmeli.
+                if expired_count:
+                    os.makedirs(output_dir, exist_ok=True)
+                    generate_tts_audio(prev_items, output_dir)
+
                 save_to_cdn(fallback_summary_data, total_scanned, raw_news, seen_links)
                 print("✅ Gündem korunarak yeni linkler hafızaya (cache) alındı!")
                 break
 
+            # has_changes=true: liste doğrulaması
+            try:
+                summary["detailed_summary"] = validate_items(summary.get("detailed_summary"))
+            except ValueError:
+                summary = None  # Geçersiz LLM çıktısı: yeniden sorulsun
+                raise
+
             summary = resolve_is_new_hybrid(summary, raw_news, prev_summary)
 
-            now_iso = datetime.now(tr_tz).isoformat(timespec='seconds')
+            now_iso = datetime.now(TR_TZ).isoformat(timespec='seconds')
             summary["detailed_summary"] = track_first_seen(
-                summary.get("detailed_summary", []), prev_summary, now_iso
+                summary["detailed_summary"], prev_summary, now_iso
             )
 
-            output_dir = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                'cdn_data', 'summaries'
-            )
             os.makedirs(output_dir, exist_ok=True)
-            generate_tts_audio(summary.get("detailed_summary", []), output_dir)
+            generate_tts_audio(summary["detailed_summary"], output_dir)
 
             save_to_cdn(summary, total_scanned, raw_news, seen_links)
             print("✅ SAATLİK YAPAY ZEKA ÖZETİ BAŞARIYLA OLUŞTURULDU!")
             break
+
+        except QuotaExhaustedError as e:
+            # Günlük kota bittiyse bekleyip tekrar denemek işe yaramaz.
+            print(f"🚨 {e} Yeniden deneme yapılmayacak.")
+            sys.exit(1)
         except Exception as e:
             last_error = e
             print(f"❌ Deneme {deneme + 1} başarısız: {e}")
@@ -563,4 +824,4 @@ if __name__ == "__main__":
                 time.sleep(15 * (deneme + 1))
     else:
         print(f"🚨 4 denemenin tamamı başarısız oldu! Son hata: {last_error}")
-        exit(1)
+        sys.exit(1)
