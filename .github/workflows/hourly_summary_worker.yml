@@ -101,5 +101,5 @@ jobs:
         continue-on-error: true
         env:
           FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
-          PUSH_TOPIC: daily_summary_test
+          PUSH_TOPIC: daily_summary
         run: python scripts/send_morning_push.py
