@@ -51,6 +51,11 @@ RETRYABLE_MARKERS = QUOTA_MARKERS + ("503", "UNAVAILABLE", "404", "NOT_FOUND")
 # Chirp 3 HD istek başına ~5000 bayt sınırı var; güvenli pay bırakıyoruz.
 TTS_MAX_BYTES = 4500
 
+# source_titles içindeki "[CNN Türk] Başlık" / "CNN Türk] Başlık" önekini temizler.
+# Köşeli parantez içermeyen en fazla 40 karakterlik kaynak adını hedefler;
+# böylece başlığın ortasındaki "[Video]" gibi ifadeler yanlışlıkla silinmez.
+SOURCE_PREFIX_RE = re.compile(r'^\[?[^\[\]]{1,40}\]\s*')
+
 SOURCES = [
     {"name": "CNN Türk",     "url": "https://www.cnnturk.com/feed/rss/all/news"},
     {"name": "Hürriyet",     "url": "https://www.hurriyet.com.tr/rss/anasayfa"},
@@ -476,7 +481,10 @@ def resolve_is_new_hybrid(summary_data, raw_news, previous_summary_data):
         source_links = []
 
         for t in source_titles:
-            clean_t = t.strip().lower()
+            # "CNN Türk] Başlık" veya "[CNN Türk] Başlık" önekini temizler
+            clean_t = SOURCE_PREFIX_RE.sub('', t).strip().lower()
+            if not clean_t:
+                continue
             best_link, best_score = None, 0
             for raw_title, raw_link in title_to_link.items():
                 score = fuzz.ratio(clean_t, raw_title)
@@ -679,21 +687,25 @@ def get_edition_slot(now_tr: datetime) -> str:
     return chosen.strftime("%H:%M")
 
 
-def save_to_cdn(summary_data, scanned_count, all_raw_news, previous_seen_links):
+def save_to_cdn(summary_data, scanned_count, all_raw_news, previous_seen_links, audio_version=None):
     output_dir = get_output_dir()
     os.makedirs(output_dir, exist_ok=True)
 
     now_tr = datetime.now(TR_TZ)
     yesterday_tr = now_tr - timedelta(hours=24)
     doc_id = now_tr.strftime("%Y-%m-%d_%H-%M")
+    now_iso = now_tr.isoformat(timespec='seconds')
 
     cdn_payload = {
         "date": doc_id,
-        "generated_at": now_tr.isoformat(timespec='seconds'),
+        "generated_at": now_iso,
+        # Yalnızca ses gerçekten yeniden üretildiğinde değişir; uygulama
+        # dosya adı / trackId / kayıtlı konum için bunu kullanır.
+        "audio_version": audio_version or now_iso,
         "edition_slot": get_edition_slot(now_tr),
         "range": {
             "start": yesterday_tr.isoformat(timespec='seconds'),
-            "end": now_tr.isoformat(timespec='seconds')
+            "end": now_iso
         },
         "scanned_count": scanned_count,
         "items": summary_data.get('detailed_summary') or [],
@@ -783,12 +795,26 @@ if __name__ == "__main__":
                     "sources_used": (prev_summary or {}).get("sources", "")
                 }
 
+                now_iso = datetime.now(TR_TZ).isoformat(timespec='seconds')
                 # Bayat maddeler düştüyse JSON değişti; ses de yeniden üretilmeli.
                 if expired_count:
                     os.makedirs(output_dir, exist_ok=True)
                     generate_tts_audio(prev_items, output_dir)
+                    audio_version = now_iso
+                else:
+                    audio_version = (
+                        (prev_summary or {}).get("audio_version")
+                        or (prev_summary or {}).get("generated_at")
+                        or now_iso
+                    )
 
-                save_to_cdn(fallback_summary_data, total_scanned, raw_news, seen_links)
+                save_to_cdn(
+                    fallback_summary_data,
+                    total_scanned,
+                    raw_news,
+                    seen_links,
+                    audio_version=audio_version
+                )
                 print("✅ Gündem korunarak yeni linkler hafızaya (cache) alındı!")
                 break
 
@@ -809,7 +835,7 @@ if __name__ == "__main__":
             os.makedirs(output_dir, exist_ok=True)
             generate_tts_audio(summary["detailed_summary"], output_dir)
 
-            save_to_cdn(summary, total_scanned, raw_news, seen_links)
+            save_to_cdn(summary, total_scanned, raw_news, seen_links, audio_version=now_iso)
             print("✅ SAATLİK YAPAY ZEKA ÖZETİ BAŞARIYLA OLUŞTURULDU!")
             break
 
