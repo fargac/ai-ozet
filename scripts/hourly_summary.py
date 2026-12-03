@@ -48,6 +48,14 @@ MODEL_FALLBACK_CHAIN = [
     'gemini-3.1-flash-lite',
 ]
 
+# "Değişiklik yok" kararı yalnızca bu modellerden geldiyse yeni haberler "görüldü" sayılır.
+# Yedek (zayıf) modelden gelen karar haberleri tüketmez: sonraki turda yeniden değerlendirilir.
+PRIMARY_MODELS = tuple(MODEL_FALLBACK_CHAIN[:2])
+
+# Geçici 503/UNAVAILABLE hatasında aynı modeli bu aralıklarla (sn) tekrar dene, sonra sıradaki modele geç.
+TRANSIENT_MARKERS = ("503", "UNAVAILABLE")
+TRANSIENT_RETRY_DELAYS = (10, 25)
+
 QUOTA_MARKERS = ("429", "RESOURCE_EXHAUSTED")
 RETRYABLE_MARKERS = QUOTA_MARKERS + ("503", "UNAVAILABLE", "404", "NOT_FOUND")
 
@@ -202,7 +210,8 @@ def fetch_source(source, today_start):
                 "source": source['name'],
                 "title": title,
                 "desc": clean_desc,
-                "link": link
+                "link": link,
+                "published": pub_date
             })
         except Exception as e:
             print(f"⚠️ {source['name']} girdisi atlandı: {e}")
@@ -226,6 +235,9 @@ def get_todays_news():
                 continue
             seen.add(n['link'])
             news.append(n)
+
+    # Modele en yeni haberler önce gitsin.
+    news.sort(key=lambda n: n['published'], reverse=True)
     return news
 
 
@@ -319,7 +331,17 @@ def track_first_seen(summary_items, previous_summary_data, now_iso):
 # Yapay zeka
 # ----------------------------------------------------------------------------
 def generate_ai_summary(new_news_data, previous_summary_data=None):
-    news_text = "\n".join([f"- [{n['source']}] {n['title']} (Detay: {n['desc']})" for n in new_news_data])
+    def _clock(n):
+        pub = n.get('published')
+        return pub.astimezone(TR_TZ).strftime('%H:%M') if pub else '--:--'
+
+    # Başlık biçimi "[Kaynak] Başlık" olarak korunur (source_titles eşleştirmesi buna dayanır);
+    # saat Detay bölümünün başına eklenir.
+    news_text = "\n".join([
+        f"- [{n['source']}] {n['title']} (Saat {_clock(n)} | Detay: {n['desc']})"
+        for n in new_news_data
+    ])
+    now_str = datetime.now(TR_TZ).strftime('%d.%m.%Y %H:%M')
 
     prev_items = []
     if previous_summary_data and previous_summary_data.get("items"):
@@ -350,7 +372,10 @@ def generate_ai_summary(new_news_data, previous_summary_data=None):
     prompt = f"""
 Sen Gezo Gündem uygulamasının Kıdemli Genel Yayın Yönetmenisin.
 
-Aşağıda SON GÜNCELLEMEDEN BU YANA sisteme düşmüş olan SADECE YENİ HABERLER (DELTA HAVUZU) bulunuyor:
+ŞU ANKİ ZAMAN (Türkiye saati): {now_str}
+
+Aşağıda SON GÜNCELLEMEDEN BU YANA sisteme düşmüş olan SADECE YENİ HABERLER (DELTA HAVUZU) bulunuyor.
+Haberler en yeniden en eskiye sıralıdır ve her birinin yanında yayın saati yazar:
 {news_text}
 
 Aşağıda ise sistemde kayıtlı olan MEVCUT GÜNDEM bulunuyor (Bu veri, önceki çalıştırmada üretilmiş JSON'daki `detailed_summary` listesidir):
@@ -420,11 +445,18 @@ Benzer önemdeki olayların sırası korunmalıdır.
 AA • Reuters • BBC • TRT Haber
 Aynı kaynak adını tekrar etme.
 
-10. DEĞİŞTİRME KARARI VE ÇIKTI OPTİMİZASYONU:
+10. ZAMAN DUYARLILIĞI VE SOMUTLAŞTIRMA:
+Şu anki saat yukarıda verilmiştir.
+- Başlıklarda "açıklanacak", "yapılacak", "bekleniyor" gibi gelecek zaman ifadeleri varsa olayı gerçekleşmiş gibi ("açıklandı", "yapıldı") yazma. Olay henüz gerçekleşmediyse gelecek ya da şimdiki zamanla yaz.
+- Mevcut gündemde "açıklanacak/bekleniyor" diye duran bir olayın sonucu, rakamı, skoru ya da kararı Delta Havuzu'nda varsa bu bir DURUM DEĞİŞİKLİĞİDİR: has_changes=true döndür, başlığı ve `desc` alanını somut veriyle güncelle.
+- Mevcut bir madde olayı "gerçekleşti" diye anlatıyor ama somut veri (rakam, skor, karar) içermiyorsa ve Delta Havuzu'nda bu veri varsa maddeyi güncelle.
+
+11. DEĞİŞTİRME KARARI VE ÇIKTI OPTİMİZASYONU:
 `has_changes=true` yalnızca şu durumlarda döndürülmelidir:
 - Listeye gerçekten daha önemli yeni bir olay girdiyse.
 - Mevcut önemli bir olayda kamuoyu açısından anlamlı yeni bir gelişme oluştuysa.
 - Mevcut listedeki bir olayın DURUMU değiştiyse (madde 3'teki gibi).
+- Mevcut bir maddenin beklenen sonucu ya da somut verisi geldiyse (madde 10).
 
 Bunun dışındaki tüm durumlarda:
 {{"has_changes": false}}
@@ -437,48 +469,62 @@ Eğer `has_changes=false` ise başka hiçbir alan döndürme.
         http_options={'api_version': 'v1beta'}
     )
 
+    print(f"📝 Prompt boyutu: {len(prompt)} karakter ({len(new_news_data)} haber, {len(prev_items)} mevcut madde)")
+
     last_error = None
     failures = 0
     quota_failures = 0
 
     for model_name in MODEL_FALLBACK_CHAIN:
-        try:
-            print(f"🤖 Yapay zeka modeli '{model_name}' ile {len(new_news_data)} yeni haber değerlendiriliyor...")
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=genai.types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=SummaryResponse
+        transient_attempt = 0
+        while True:
+            try:
+                print(f"🤖 Yapay zeka modeli '{model_name}' ile {len(new_news_data)} yeni haber değerlendiriliyor...")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=genai.types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=SummaryResponse
+                    )
                 )
-            )
 
-            data = None
-            parsed = getattr(response, "parsed", None)
-            if isinstance(parsed, SummaryResponse):
-                data = parsed.model_dump(exclude_none=True)
-            elif response.text:
-                data = json.loads(response.text)
+                data = None
+                parsed = getattr(response, "parsed", None)
+                if isinstance(parsed, SummaryResponse):
+                    data = parsed.model_dump(exclude_none=True)
+                elif response.text:
+                    data = json.loads(response.text)
 
-            if data is None:
-                # Güvenlik filtresi vb. nedeniyle boş yanıt: sıradaki modeli dene.
-                failures += 1
-                last_error = ValueError(f"{model_name} boş/engellenmiş yanıt döndürdü.")
-                print(f"⚠️ {model_name} boş yanıt döndürdü. Sıradaki modele geçiliyor...")
-                continue
+                if data is None:
+                    # Güvenlik filtresi vb. nedeniyle boş yanıt: sıradaki modeli dene.
+                    failures += 1
+                    last_error = ValueError(f"{model_name} boş/engellenmiş yanıt döndürdü.")
+                    print(f"⚠️ {model_name} boş yanıt döndürdü. Sıradaki modele geçiliyor...")
+                    break
 
-            return data
+                data["_model"] = model_name
+                return data
 
-        except Exception as e:
-            last_error = e
-            error_str = str(e)
-            if any(code in error_str for code in RETRYABLE_MARKERS):
-                failures += 1
-                if any(code in error_str for code in QUOTA_MARKERS):
-                    quota_failures += 1
-                print(f"⚠️ {model_name} başarısız ({error_str[:120]}...). Sıradaki modele geçiliyor...")
-                continue
-            raise
+            except Exception as e:
+                last_error = e
+                error_str = str(e)
+
+                # Geçici yüksek talep (503): aynı modeli kısa beklemelerle tekrar dene.
+                if any(code in error_str for code in TRANSIENT_MARKERS) and transient_attempt < len(TRANSIENT_RETRY_DELAYS):
+                    delay = TRANSIENT_RETRY_DELAYS[transient_attempt]
+                    transient_attempt += 1
+                    print(f"⏳ {model_name} geçici hata verdi, {delay} sn sonra tekrar denenecek ({transient_attempt}/{len(TRANSIENT_RETRY_DELAYS)}).")
+                    time.sleep(delay)
+                    continue
+
+                if any(code in error_str for code in RETRYABLE_MARKERS):
+                    failures += 1
+                    if any(code in error_str for code in QUOTA_MARKERS):
+                        quota_failures += 1
+                    print(f"⚠️ {model_name} başarısız ({error_str[:120]}...). Sıradaki modele geçiliyor...")
+                    break
+                raise
 
     if failures and quota_failures == failures == len(MODEL_FALLBACK_CHAIN):
         raise QuotaExhaustedError("Tüm modellerin kotası dolu.")
@@ -845,10 +891,17 @@ if __name__ == "__main__":
                         or now_iso
                     )
 
+                # Karar yedek (zayıf) modelden geldiyse yeni haberler "görüldü" yazılmaz;
+                # sonraki turda (güçlü modelle) yeniden değerlendirilir.
+                model_used = summary.get("_model")
+                consume_delta = model_used in PRIMARY_MODELS
+                if not consume_delta:
+                    print(f"⚠️ 'Değişiklik yok' kararı yedek modelden ({model_used}) geldi; yeni haberler görüldü sayılmadı.")
+
                 save_to_cdn(
                     fallback_summary_data,
                     total_scanned,
-                    raw_news,
+                    raw_news if consume_delta else [],
                     seen_links,
                     audio_version=audio_version
                 )
