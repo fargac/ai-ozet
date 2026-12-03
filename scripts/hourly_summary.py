@@ -36,6 +36,9 @@ STALE_ITEM_MAX_AGE_HOURS = 16
 MIN_ITEMS = 4
 MAX_ITEMS = 6
 
+# Bir maddede tutulacak en fazla kaynak linki (en yeniler korunur).
+MAX_SOURCE_LINKS = 6
+
 # 5 Katmanlı Ücretsiz Kota Yedekleme Zinciri (Standart 20 RPD x3 + Lite 500 RPD x2)
 MODEL_FALLBACK_CHAIN = [
     'gemini-3.8-flash',
@@ -270,6 +273,11 @@ def track_first_seen(summary_items, previous_summary_data, now_iso):
     for item in summary_items:
         prev = prev_by_title.get(item.get("title"))
         item["first_seen"] = prev["first_seen"] if prev and prev.get("first_seen") else now_iso
+
+        # Eski başlıklar RSS feed'inden düşse bile önceki turda eşleşen linkler kaybolmasın.
+        prev_links = (prev or {}).get("source_links") or []
+        merged_links = list(dict.fromkeys(prev_links + (item.get("source_links") or [])))
+        item["source_links"] = merged_links[-MAX_SOURCE_LINKS:]
 
         changed = (not prev) or prev.get("desc") != item.get("desc")
         if changed:
