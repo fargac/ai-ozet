@@ -130,6 +130,33 @@ def normalize_link(link):
         return link
 
 
+def build_sources_line(items, fallback=""):
+    """Maddelerin gerçek source_links alan adlarından 'CNN Türk • Sözcü' satırı üretir.
+    SOURCES listesi tek kaynak: ad <-> alan adı eşleşmesi buradan türetilir.
+    Hiç link eşleşmediyse (ör. eski veri) modelin yazdığı satıra düşer."""
+    domain_to_name = {}
+    for src in SOURCES:
+        host = (urlsplit(src["url"]).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host:
+            domain_to_name[host] = src["name"]
+
+    names = []
+    for item in items or []:
+        for link in (item or {}).get("source_links") or []:
+            host = (urlsplit(link).hostname or "").lower()
+            if host.startswith("www."):
+                host = host[4:]
+            for domain, name in domain_to_name.items():
+                if host == domain or host.endswith("." + domain):
+                    if name not in names:
+                        names.append(name)
+                    break
+
+    return " • ".join(names) if names else (fallback or "")
+
+
 # ----------------------------------------------------------------------------
 # Haber toplama
 # ----------------------------------------------------------------------------
@@ -704,6 +731,8 @@ def save_to_cdn(summary_data, scanned_count, all_raw_news, previous_seen_links, 
     doc_id = now_tr.strftime("%Y-%m-%d_%H-%M")
     now_iso = now_tr.isoformat(timespec='seconds')
 
+    items_out = summary_data.get('detailed_summary') or []
+
     cdn_payload = {
         "date": doc_id,
         "generated_at": now_iso,
@@ -716,8 +745,8 @@ def save_to_cdn(summary_data, scanned_count, all_raw_news, previous_seen_links, 
             "end": now_iso
         },
         "scanned_count": scanned_count,
-        "items": summary_data.get('detailed_summary') or [],
-        "sources": summary_data.get('sources_used') or ""
+        "items": items_out,
+        "sources": build_sources_line(items_out, summary_data.get('sources_used') or "")
     }
 
     latest_path = os.path.join(output_dir, "hourly_latest.json")
