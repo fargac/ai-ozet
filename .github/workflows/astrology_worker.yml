@@ -1,0 +1,105 @@
+name: Gezo Astroloji Ongoru Uretici
+
+on:
+  # Her Pazar TR 22:00 (UTC 19:00) haftalık öngörüyü günceller
+  schedule:
+    - cron: '0 19 * * 0'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Üretim modu'
+        required: true
+        default: 'weekly'
+        type: choice
+        options:
+          - weekly
+          - yearly
+          - both
+      year:
+        description: 'Yıllık rehber yılı (yearly/both seçiliyse)'
+        required: false
+        default: '2027'
+        type: string
+
+concurrency:
+  group: astrology-worker
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run-astrology:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Kodlari Cek
+        uses: actions/checkout@v4
+
+      - name: Python Kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'scripts/requirements_astrology.txt'
+
+      - name: Skyfield Efemeris Cache (de421.bsp)
+        uses: actions/cache@v4
+        with:
+          path: .cache/skyfield
+          key: skyfield-de421-v1
+
+      - name: Kutuphaneleri Yukle
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r scripts/requirements_astrology.txt
+
+      - name: Astroloji Icerigini Uret
+        env:
+          PYTHONUNBUFFERED: "1"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODE: ${{ github.event.inputs.mode || 'weekly' }}
+          YEAR: ${{ github.event.inputs.year || '2027' }}
+        run: python scripts/astrology_generator.py --mode "$MODE" --year "$YEAR"
+
+      - name: R2'ye Yukle
+        if: hashFiles('cdn_data/astrology/.upload_ready') != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          set -e
+          ENDPOINT="https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com"
+
+          while IFS= read -r fname; do
+            [ -z "$fname" ] && continue
+            CACHE_CTRL="public, max-age=3600"
+            if [[ "$fname" == yearly_* ]]; then
+              CACHE_CTRL="public, max-age=86400"
+            fi
+            aws s3 cp "cdn_data/astrology/${fname}" "s3://gezo-data/astrology/${fname}"               --content-type "application/json; charset=utf-8"               --cache-control "$CACHE_CTRL"               --endpoint-url "$ENDPOINT" --no-progress
+          done < cdn_data/astrology/.upload_ready
+
+      - name: Guncel Main'i Cek
+        if: hashFiles('cdn_data/astrology/.upload_ready') != ''
+        run: |
+          git fetch origin main
+          git rebase origin/main --autostash
+
+      - name: Github'a Pushla
+        if: hashFiles('cdn_data/astrology/.upload_ready') != ''
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "feat(cdn): Astroloji ongoruleri guncellendi"
+          file_pattern: 'cdn_data/astrology/*.json'
+
+      - name: Cloudflare Cache Temizle (Yalnizca Guncellenen Astroloji URL'leri)
+        if: hashFiles('cdn_data/astrology/.upload_ready') != ''
+        run: |
+          URLS=$(python -c '
+          import json
+          with open("cdn_data/astrology/.upload_ready", encoding="utf-8") as f:
+              names = [line.strip() for line in f if line.strip()]
+          print(json.dumps({"files": [f"https://api.gezoist.com/astrology/{n}" for n in names]}))
+          ')
+          curl -fsS -X POST "https://api.cloudflare.com/client/v4/zones/${{ secrets.CF_ZONE_ID }}/purge_cache"             -H "Authorization: Bearer ${{ secrets.CF_PURGE_TOKEN }}"             -H "Content-Type: application/json"             --data "$URLS"
