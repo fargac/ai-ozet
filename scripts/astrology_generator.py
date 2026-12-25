@@ -72,6 +72,18 @@ PLANETS = [
     ("pluto", "Plüton", "pluto barycenter", True),
 ]
 
+# Gezegen başına minimum geri hareket eşiği (24 saatlik boylam değişimi, derece)
+RETRO_MIN_DELTA_DEG = {
+    "mercury": -0.01,
+    "venus": -0.01,
+    "mars": -0.01,
+    "jupiter": -0.015,
+    "saturn": -0.02,
+    "uranus": -0.01,
+    "neptune": -0.01,
+    "pluto": -0.01,
+}
+
 ASPECT_DEFS = [
     (0, "Kavuşum", 2.0),
     (90, "Kare", 1.8),
@@ -245,12 +257,13 @@ class SkyEngine:
         lat, lon, _ = astrometric.frame_latlon(ecliptic_frame)
         return lon.degrees % 360.0, lat.degrees
 
-    def is_retrograde(self, eph_key: str, dt_tr: datetime) -> bool:
+    def is_retrograde(self, planet_key: str, eph_key: str, dt_tr: datetime) -> bool:
         t1 = self._time_from_tr(dt_tr - timedelta(hours=12))
         t2 = self._time_from_tr(dt_tr + timedelta(hours=12))
         lon1, _ = self.planet_position(eph_key, t1)
         lon2, _ = self.planet_position(eph_key, t2)
-        return angle_diff_signed(lon2, lon1) < 0.0
+        threshold = RETRO_MIN_DELTA_DEG.get(planet_key, -0.01)
+        return angle_diff_signed(lon2, lon1) < threshold
 
     def snapshot(self, dt_tr: datetime) -> dict:
         t = self._time_from_tr(dt_tr)
@@ -258,7 +271,7 @@ class SkyEngine:
         for key, tr_name, eph_key, can_retro in PLANETS:
             lon, lat = self.planet_position(eph_key, t)
             sign_id, sign_name, sign_deg = deg_to_sign(lon)
-            retro = self.is_retrograde(eph_key, dt_tr) if can_retro else False
+            retro = self.is_retrograde(key, eph_key, dt_tr) if can_retro else False
             result[key] = {
                 "name": tr_name,
                 "lon": round(lon, 2),
@@ -284,7 +297,6 @@ class SkyEngine:
             moon_lon, moon_lat = self.planet_position("moon", t)
             sign_id, sign_name, sign_deg = deg_to_sign(moon_lon)
 
-            # Tutulma kontrolü: Yeniay/Dolunay anında Ay'ın ekliptik enlemi düğüme çok yakınsa tutulma olur
             is_eclipse = False
             eclipse_label = None
             if phase == 0 and abs(moon_lat) < 1.55:
@@ -327,7 +339,7 @@ class SkyEngine:
                 continue
             for key, tr_name, _, can_retro in PLANETS:
                 if key == "moon":
-                    continue  # Ay her 2.5 günde bir değişir, haftalık öngörüde kalabalık yapmasın
+                    continue
                 if prev_s[key]["sign"] != curr_s[key]["sign"]:
                     ingresses.append({
                         "date": curr_d.isoformat(),
@@ -345,14 +357,12 @@ class SkyEngine:
                         "sign": curr_s[key]["sign"],
                     })
 
-        # Hafta boyunca aktif retrolar
         active_retrogrades = [
             {"planet": info["name"], "sign": info["sign"]}
             for info in mid_snap.values()
             if info["retrograde"]
         ]
 
-        # Önemli gezegen açıları (Ay hariç; haftanın en kesin günü seçilir)
         aspect_keys = [p[0] for p in PLANETS if p[0] != "moon"]
         best_aspects = {}
         for d, snap in daily_snaps:
@@ -400,8 +410,6 @@ class SkyEngine:
         end_d = date(year, 12, 31)
         total_days = (end_d - start_d).days + 1
 
-        # Yıllık öngörüde sadece büyük gezegen geçişleri (Jüpiter, Satürn, Uranüs, Neptün, Plüton)
-        # ve Merkür/Venüs/Mars/Jüpiter/Satürn retroları + tüm tutulmalar çıkarılır.
         slow_keys = {"jupiter", "saturn", "uranus", "neptune", "pluto"}
         retro_track_keys = {"mercury", "venus", "mars", "jupiter", "saturn"}
 
@@ -456,7 +464,6 @@ class SkyEngine:
 
         lunations = self.find_lunations(start_d, end_d)
         eclipses = [e for e in lunations if e["is_eclipse"]]
-
         year_start_snap = self.snapshot(datetime(year, 1, 1, 12, 0, tzinfo=TR_TZ))
 
         return {
@@ -509,7 +516,6 @@ def call_gemini_structured(prompt: str, schema_cls):
                 else:
                     raise SchemaIncompleteError(f"{model_name} boş yanıt döndürdü.")
 
-                # 12 burcun tamamı tekil ve eksiksiz gelmiş mi kontrol et
                 signs_list = data.get("signs") or []
                 returned_ids = {item["sign_id"] for item in signs_list}
                 if len(signs_list) != 12 or set(VALID_SIGN_IDS) != returned_ids:
