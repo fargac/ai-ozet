@@ -1,9 +1,7 @@
 name: Gezo Astroloji Ongoru Uretici
 
 on:
-  # Her Pazar TR 22:00 (UTC 19:00) haftalık öngörüyü günceller
-  schedule:
-    - cron: '0 19 * * 0'
+  # Her Pazar TR 20:55'te gezo-cloudfare Worker tetikler
   workflow_dispatch:
     inputs:
       mode:
