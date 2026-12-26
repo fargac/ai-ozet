@@ -805,7 +805,7 @@ Bu gerçek gökyüzü takvimine dayanarak "{year}'de Burçları Neler Bekliyor?"
 KESİN KURALLAR:
 1. SADECE yukarıdaki JSON'da yer alan tutulma tarihleri, gezegen geçişleri ve retro dönemlerine dayan. Veride olmayan hiçbir astronomik tarih, retro veya geçişi UYDURMA.
 2. Dil ve ton: Merak uyandıran ama abartısız, somut, modern ve akıcı Türkçe kullan.
-3. Sorumluluk sınırı: Eğlence ve genel eğilim tonunda kal. Tıbbi, hukuki veya kesin finansal yönlendirme yapma.
+3. Sorumluluk sınırı: Eğlence ve genel eğilim tonunda kal. Tıbbi, hukuki veya kesin finansal yönlendirme yapma. Kesin kazanç, terfi veya sonuç vaadi yazma; "-abilir" gibi olasılık dili kullan.
 4. `transit_summaries` dizisinde yukarıdaki `calendar_events` listesinde yer alan HER BİR `event_id` için (birebir aynı `event_id` ile) 2 cümlelik sade ve özgün etki açıklaması yaz. Hiçbir `event_id` atlanmamalıdır.
 5. `signs` dizisinde şu 12 burcun TAMAMI eksiksiz ve birer kez yer almalıdır:
    koc, boga, ikizler, yengec, aslan, basak, terazi, akrep, yay, oglak, kova, balik.
