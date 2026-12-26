@@ -72,17 +72,13 @@ PLANETS = [
     ("pluto", "Plüton", "pluto barycenter", True),
 ]
 
-# Gezegen başına minimum geri hareket eşiği (24 saatlik boylam değişimi, derece)
-RETRO_MIN_DELTA_DEG = {
-    "mercury": -0.01,
-    "venus": -0.01,
-    "mars": -0.01,
-    "jupiter": -0.015,
-    "saturn": -0.02,
-    "uranus": -0.01,
-    "neptune": -0.01,
-    "pluto": -0.01,
+PLANET_META = {
+    key: {"name": tr_name, "eph_key": eph_key, "can_retro": can_retro}
+    for key, tr_name, eph_key, can_retro in PLANETS
 }
+
+# Yıllık gökyüzü takvimine (major_transits) kesin olarak dahil edilecek retro gezegenleri
+YEARLY_CALENDAR_RETRO_KEYS = ("mercury", "venus", "mars", "saturn")
 
 ASPECT_DEFS = [
     (0, "Kavuşum", 2.0),
@@ -109,8 +105,8 @@ class SchemaIncompleteError(ValueError):
 # Pydantic Şemaları (Gemini Structured Output uyumlu — serbest dict yerine List)
 # ============================================================================
 class NotableEventItem(BaseModel):
-    date_label: str = Field(description="Tarih veya gün etiketi. Örn: '28 Aralık' veya 'Hafta boyunca'")
-    title: str = Field(description="Kısa başlık (en fazla 6 kelime). Örn: 'Yengeç Burcunda Dolunay'")
+    date_label: str = Field(description="Verideki birebir TR tarih etiketi (örn: '21 Aralık' veya '24 Aralık').")
+    title: str = Field(description="Kısa ve doğal başlık (en fazla 6 kelime). Örn: 'Yengeç Burcunda Dolunay'")
     impact: str = Field(description="1-2 cümlelik somut, sade etki açıklaması.")
 
 
@@ -137,10 +133,9 @@ class WeeklyAstrologyResponse(BaseModel):
     signs: List[WeeklySignForecast] = Field(description="12 burcun tamamı eksiksiz listelenmelidir.")
 
 
-class YearlyTransitItem(BaseModel):
-    period: str = Field(description="Dönem bilgisi. Örn: 'Şubat 2027' veya 'Temmuz - Ağustos 2027'")
-    title: str = Field(description="Kısa olay başlığı (en fazla 7 kelime).")
-    summary: str = Field(description="2 cümlelik genel etki açıklaması.")
+class YearlyTransitSummaryItem(BaseModel):
+    event_id: str = Field(description="calendar_events içindeki olayın birebir event_id değeri (örn: 'e1').")
+    summary: str = Field(description="Bu gökyüzü olayının 2 cümlelik sade, genel etki açıklaması.")
 
 
 class YearlySignForecast(BaseModel):
@@ -156,7 +151,9 @@ class YearlySignForecast(BaseModel):
 class YearlyAstrologyResponse(BaseModel):
     year_headline: str = Field(description="Yılın gökyüzü manşeti (en fazla 9 kelime).")
     year_overview: str = Field(description="Yılın ana gökyüzü temasını anlatan 3-4 cümle.")
-    major_transits: List[YearlyTransitItem] = Field(description="Yılın en dikkat çeken 4-6 büyük gökyüzü olayı.")
+    transit_summaries: List[YearlyTransitSummaryItem] = Field(
+        description="calendar_events dizisindeki HER bir event_id için eksiksiz 2 cümlelik etki açıklaması."
+    )
     signs: List[YearlySignForecast] = Field(description="12 burcun tamamı eksiksiz listelenmelidir.")
 
 
@@ -199,6 +196,18 @@ def format_tr_date_full(d: date) -> str:
     return f"{d.day} {TR_MONTHS[d.month]} {d.year}"
 
 
+def format_tr_period(start_d: date, end_d: date) -> str:
+    if start_d.year == end_d.year:
+        return f"{format_tr_date(start_d)} - {format_tr_date_full(end_d)}"
+    return f"{format_tr_date_full(start_d)} - {format_tr_date_full(end_d)}"
+
+
+def format_retro_title(planet_name: str, start_sign: str, end_sign: str) -> str:
+    if start_sign == end_sign:
+        return f"{planet_name} Retrosu ({start_sign})"
+    return f"{planet_name} Retrosu ({start_sign} → {end_sign})"
+
+
 def deg_to_sign(deg: float) -> tuple[str, str, float]:
     norm = deg % 360.0
     idx = int(norm // 30) % 12
@@ -233,6 +242,61 @@ def resolve_target_week(week_start_arg: Optional[str], now_tr: datetime) -> tupl
     return monday, monday + timedelta(days=6)
 
 
+def build_yearly_calendar_events(
+    year: int,
+    major_ingresses: list[dict],
+    eclipses: list[dict],
+    retro_windows: dict[str, list[dict]],
+) -> list[dict]:
+    """
+    Yıllık gökyüzü takvimi satırlarını deterministik biçimde (efemeris kaynaklı) üretir.
+    Tarihler ve başlıklar doğrudan astronomi hesabından gelir; LLM yalnızca yorumu yazar.
+    """
+    raw_events: list[dict] = []
+
+    for ing in major_ingresses:
+        raw_events.append({
+            "sort_date": ing["date"],
+            "sort_order": 1,
+            "kind": "ingress",
+            "period": ing["date_tr"],
+            "title": f"{ing['planet']} {ing['to_sign']} Burcuna Geçiyor",
+        })
+
+    for ec in eclipses:
+        eclipse_label = ec.get("eclipse_type") or ec.get("phase") or "Tutulma"
+        raw_events.append({
+            "sort_date": ec["date"],
+            "sort_order": 0,
+            "kind": "eclipse",
+            "period": f"{ec['date_tr']} {year}",
+            "title": f"{ec['sign']} Burcunda {eclipse_label}",
+        })
+
+    for key in YEARLY_CALENDAR_RETRO_KEYS:
+        for win in retro_windows.get(key, []):
+            raw_events.append({
+                "sort_date": win["start_date"],
+                "sort_order": 2,
+                "kind": "retrograde",
+                "period": win["period"],
+                "title": format_retro_title(win["planet"], win["start_sign"], win["end_sign"]),
+            })
+
+    raw_events.sort(key=lambda item: (item["sort_date"], item["sort_order"], item["title"]))
+
+    events: list[dict] = []
+    for idx, item in enumerate(raw_events, start=1):
+        events.append({
+            "event_id": f"e{idx}",
+            "kind": item["kind"],
+            "sort_date": item["sort_date"],
+            "period": item["period"],
+            "title": item["title"],
+        })
+    return events
+
+
 # ============================================================================
 # Astronomi Motoru (Skyfield + NASA JPL DE421, MIT Lisans)
 # ============================================================================
@@ -257,13 +321,68 @@ class SkyEngine:
         lat, lon, _ = astrometric.frame_latlon(ecliptic_frame)
         return lon.degrees % 360.0, lat.degrees
 
-    def is_retrograde(self, planet_key: str, eph_key: str, dt_tr: datetime) -> bool:
-        t1 = self._time_from_tr(dt_tr - timedelta(hours=12))
-        t2 = self._time_from_tr(dt_tr + timedelta(hours=12))
+    def lon_velocity(self, eph_key: str, dt_tr: datetime, half_step_minutes: int = 30) -> float:
+        """
+        Verilen TR zamanındaki anlık ekliptik boylam hızını (derece/saat) döndürür.
+        Simetrik merkezi fark (±30 dk) kullanıldığı için durak (station) yakınında
+        eşik sapması oluşmaz.
+        """
+        t1 = self._time_from_tr(dt_tr - timedelta(minutes=half_step_minutes))
+        t2 = self._time_from_tr(dt_tr + timedelta(minutes=half_step_minutes))
         lon1, _ = self.planet_position(eph_key, t1)
         lon2, _ = self.planet_position(eph_key, t2)
-        threshold = RETRO_MIN_DELTA_DEG.get(planet_key, -0.01)
-        return angle_diff_signed(lon2, lon1) < threshold
+        hours = (half_step_minutes * 2) / 60.0
+        return angle_diff_signed(lon2, lon1) / hours
+
+    def is_retrograde(self, eph_key: str, dt_tr: datetime) -> bool:
+        return self.lon_velocity(eph_key, dt_tr) < 0.0
+
+    def find_sign_crossing(self, eph_key: str, dt_start: datetime, dt_end: datetime) -> datetime:
+        """İki zaman arasında burç değişim anını ~21 sn hassasiyetle bulur (TR saati)."""
+        lo = dt_start
+        hi = dt_end
+        lon_lo, _ = self.planet_position(eph_key, self._time_from_tr(lo))
+        sign_lo = deg_to_sign(lon_lo)[0]
+
+        for _ in range(12):  # 24 saat / 2^12 ~= 21 saniye
+            mid = lo + (hi - lo) / 2
+            lon_mid, _ = self.planet_position(eph_key, self._time_from_tr(mid))
+            if deg_to_sign(lon_mid)[0] == sign_lo:
+                lo = mid
+            else:
+                hi = mid
+        return hi
+
+    def find_station_time(self, eph_key: str, dt_start: datetime, dt_end: datetime) -> datetime:
+        """İki zaman arasında retro başlangıç/bitiş (durak) anını ~21 sn hassasiyetle bulur."""
+        lo = dt_start
+        hi = dt_end
+        retro_lo = self.is_retrograde(eph_key, lo)
+
+        for _ in range(12):  # 24 saat / 2^12 ~= 21 saniye
+            mid = lo + (hi - lo) / 2
+            if self.is_retrograde(eph_key, mid) == retro_lo:
+                lo = mid
+            else:
+                hi = mid
+        return hi
+
+    def _find_boundary_station(
+        self,
+        eph_key: str,
+        anchor_dt: datetime,
+        step_days: int,
+        max_days: int = 220,
+    ) -> Optional[datetime]:
+        """Yıl başında zaten retro olan veya yıl sonunda devam eden retroların gerçek sınırını bulur."""
+        prev_dt = anchor_dt
+        for _ in range(max_days):
+            curr_dt = prev_dt + timedelta(days=step_days)
+            if not self.is_retrograde(eph_key, curr_dt):
+                lo, hi = (curr_dt, prev_dt) if step_days < 0 else (prev_dt, curr_dt)
+                return self.find_station_time(eph_key, lo, hi)
+            prev_dt = curr_dt
+        return None
 
     def snapshot(self, dt_tr: datetime) -> dict:
         t = self._time_from_tr(dt_tr)
@@ -271,7 +390,7 @@ class SkyEngine:
         for key, tr_name, eph_key, can_retro in PLANETS:
             lon, lat = self.planet_position(eph_key, t)
             sign_id, sign_name, sign_deg = deg_to_sign(lon)
-            retro = self.is_retrograde(key, eph_key, dt_tr) if can_retro else False
+            retro = self.is_retrograde(eph_key, dt_tr) if can_retro else False
             result[key] = {
                 "name": tr_name,
                 "lon": round(lon, 2),
@@ -286,7 +405,7 @@ class SkyEngine:
     def find_lunations(self, start_date: date, end_date: date) -> list[dict]:
         """Verilen aralıktaki Yeniay (0) ve Dolunay (2) anlarını + olası tutulmaları bulur."""
         t0 = self._time_from_tr(datetime(start_date.year, start_date.month, start_date.day, 0, 0, tzinfo=TR_TZ))
-        t1 = self._time_from_tr(datetime(end_date.year, end_date.month, end_date.day, 23, 59, tzinfo=TR_TZ))
+        t1 = self._time_from_tr(datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59, tzinfo=TR_TZ))
         times, phases = almanac.find_discrete(t0, t1, almanac.moon_phases(self.eph))
 
         events = []
@@ -320,42 +439,53 @@ class SkyEngine:
         return events
 
     def scan_weekly(self, week_start: date, week_end: date) -> dict:
-        mid_week = datetime(week_start.year, week_start.month, week_start.day, 12, 0, tzinfo=TR_TZ) + timedelta(days=3)
+        start_dt = datetime(week_start.year, week_start.month, week_start.day, 0, 0, tzinfo=TR_TZ)
+        mid_dt = datetime(week_start.year, week_start.month, week_start.day, 12, 0, tzinfo=TR_TZ) + timedelta(days=3)
         start_snap = self.snapshot(datetime(week_start.year, week_start.month, week_start.day, 12, 0, tzinfo=TR_TZ))
-        mid_snap = self.snapshot(mid_week)
+        mid_snap = self.snapshot(mid_dt)
 
-        daily_snaps = []
-        for offset in range(-1, 8):
-            d = week_start + timedelta(days=offset)
-            dt = datetime(d.year, d.month, d.day, 12, 0, tzinfo=TR_TZ)
-            daily_snaps.append((d, self.snapshot(dt)))
+        # Haftanın tamamını kapsayan 00:00 TR sınırları (week_start 00:00 -> week_end+1 00:00)
+        total_days = (week_end - week_start).days + 1
+        boundary_snaps = []
+        for offset in range(total_days + 1):
+            dt = start_dt + timedelta(days=offset)
+            boundary_snaps.append((dt, self.snapshot(dt)))
 
         ingresses = []
         retro_changes = []
-        for i in range(1, len(daily_snaps)):
-            _, prev_s = daily_snaps[i - 1]
-            curr_d, curr_s = daily_snaps[i]
-            if not (week_start <= curr_d <= week_end):
-                continue
-            for key, tr_name, _, can_retro in PLANETS:
+        for i in range(1, len(boundary_snaps)):
+            prev_dt, prev_s = boundary_snaps[i - 1]
+            curr_dt, curr_s = boundary_snaps[i]
+
+            for key, tr_name, eph_key, can_retro in PLANETS:
                 if key == "moon":
                     continue
+
                 if prev_s[key]["sign"] != curr_s[key]["sign"]:
-                    ingresses.append({
-                        "date": curr_d.isoformat(),
-                        "date_tr": format_tr_date(curr_d),
-                        "planet": tr_name,
-                        "from_sign": prev_s[key]["sign"],
-                        "to_sign": curr_s[key]["sign"],
-                    })
+                    exact_dt = self.find_sign_crossing(eph_key, prev_dt, curr_dt)
+                    if week_start <= exact_dt.date() <= week_end:
+                        ingresses.append({
+                            "date": exact_dt.date().isoformat(),
+                            "date_tr": format_tr_date(exact_dt.date()),
+                            "time_tr": exact_dt.strftime("%H:%M"),
+                            "planet": tr_name,
+                            "from_sign": prev_s[key]["sign"],
+                            "to_sign": curr_s[key]["sign"],
+                        })
+
                 if can_retro and prev_s[key]["retrograde"] != curr_s[key]["retrograde"]:
-                    retro_changes.append({
-                        "date": curr_d.isoformat(),
-                        "date_tr": format_tr_date(curr_d),
-                        "planet": tr_name,
-                        "event": "Retro Başlangıcı" if curr_s[key]["retrograde"] else "Retro Bitişi (Düz Hareket)",
-                        "sign": curr_s[key]["sign"],
-                    })
+                    exact_dt = self.find_station_time(eph_key, prev_dt, curr_dt)
+                    if week_start <= exact_dt.date() <= week_end:
+                        lon, _ = self.planet_position(eph_key, self._time_from_tr(exact_dt))
+                        _, exact_sign, _ = deg_to_sign(lon)
+                        retro_changes.append({
+                            "date": exact_dt.date().isoformat(),
+                            "date_tr": format_tr_date(exact_dt.date()),
+                            "time_tr": exact_dt.strftime("%H:%M"),
+                            "planet": tr_name,
+                            "event": "Retro Başlangıcı" if curr_s[key]["retrograde"] else "Retro Bitişi (Düz Hareket)",
+                            "sign": exact_sign,
+                        })
 
         active_retrogrades = [
             {"planet": info["name"], "sign": info["sign"]}
@@ -363,11 +493,13 @@ class SkyEngine:
             if info["retrograde"]
         ]
 
+        # Keskin açıları 6 saatlik adımlarla tara (TR gün doğruluğu için)
         aspect_keys = [p[0] for p in PLANETS if p[0] != "moon"]
         best_aspects = {}
-        for d, snap in daily_snaps:
-            if not (week_start <= d <= week_end):
-                continue
+        total_steps = total_days * 4
+        for step in range(total_steps):
+            dt = start_dt + timedelta(hours=step * 6)
+            snap = self.snapshot(dt)
             for idx_a in range(len(aspect_keys)):
                 for idx_b in range(idx_a + 1, len(aspect_keys)):
                     ka, kb = aspect_keys[idx_a], aspect_keys[idx_b]
@@ -378,8 +510,8 @@ class SkyEngine:
                             pair_key = (ka, kb, aspect_name)
                             if pair_key not in best_aspects or orb < best_aspects[pair_key]["orb"]:
                                 best_aspects[pair_key] = {
-                                    "date": d.isoformat(),
-                                    "date_tr": format_tr_date(d),
+                                    "date": dt.date().isoformat(),
+                                    "date_tr": format_tr_date(dt.date()),
                                     "planet1": snap[ka]["name"],
                                     "planet2": snap[kb]["name"],
                                     "aspect": aspect_name,
@@ -410,61 +542,126 @@ class SkyEngine:
         end_d = date(year, 12, 31)
         total_days = (end_d - start_d).days + 1
 
-        slow_keys = {"jupiter", "saturn", "uranus", "neptune", "pluto"}
-        retro_track_keys = {"mercury", "venus", "mars", "jupiter", "saturn"}
+        slow_keys = ("jupiter", "saturn", "uranus", "neptune", "pluto")
+        retro_track_keys = ("mercury", "venus", "mars", "jupiter", "saturn")
 
-        prev_snap = self.snapshot(datetime(year - 1, 12, 31, 12, 0, tzinfo=TR_TZ))
-        major_ingresses = []
-        retro_windows = {k: [] for k in retro_track_keys}
-        open_retro = {}
+        jan1_dt = datetime(year, 1, 1, 0, 0, tzinfo=TR_TZ)
+        prev_dt = jan1_dt
+        prev_snap = self.snapshot(prev_dt)
 
+        major_ingresses: list[dict] = []
+        retro_windows: dict[str, list[dict]] = {k: [] for k in retro_track_keys}
+        open_retro: dict[str, dict] = {}
+
+        # Yıl başında halihazırda retro olan gezegenlerin gerçek başlangıç anını geriye dönük bul
         for k in retro_track_keys:
             if prev_snap[k]["retrograde"]:
-                open_retro[k] = {
-                    "planet": prev_snap[k]["name"],
-                    "start": f"{year - 1} sonundan devir",
-                    "start_sign": prev_snap[k]["sign"],
-                }
+                eph_key = PLANET_META[k]["eph_key"]
+                real_start = self._find_boundary_station(eph_key, jan1_dt, step_days=-1)
+                if real_start is not None:
+                    lon, _ = self.planet_position(eph_key, self._time_from_tr(real_start))
+                    _, start_sign, _ = deg_to_sign(lon)
+                    open_retro[k] = {
+                        "planet": prev_snap[k]["name"],
+                        "start_dt": real_start,
+                        "start_sign": start_sign,
+                    }
+                else:
+                    open_retro[k] = {
+                        "planet": prev_snap[k]["name"],
+                        "start_dt": jan1_dt,
+                        "start_sign": prev_snap[k]["sign"],
+                    }
 
-        for day_idx in range(total_days):
-            d = start_d + timedelta(days=day_idx)
-            snap = self.snapshot(datetime(d.year, d.month, d.day, 12, 0, tzinfo=TR_TZ))
+        # Yılın her gününü 00:00 TR sınırlarıyla tara (1 Ocak 00:00 -> sonraki yıl 1 Ocak 00:00)
+        for day_idx in range(1, total_days + 1):
+            curr_dt = jan1_dt + timedelta(days=day_idx)
+            snap = self.snapshot(curr_dt)
 
             for k in slow_keys:
                 if prev_snap[k]["sign"] != snap[k]["sign"]:
-                    major_ingresses.append({
-                        "date": d.isoformat(),
-                        "date_tr": format_tr_date_full(d),
-                        "planet": snap[k]["name"],
-                        "from_sign": prev_snap[k]["sign"],
-                        "to_sign": snap[k]["sign"],
-                    })
+                    eph_key = PLANET_META[k]["eph_key"]
+                    exact_dt = self.find_sign_crossing(eph_key, prev_dt, curr_dt)
+                    if exact_dt.year == year:
+                        major_ingresses.append({
+                            "date": exact_dt.date().isoformat(),
+                            "date_tr": format_tr_date_full(exact_dt.date()),
+                            "time_tr": exact_dt.strftime("%H:%M"),
+                            "planet": snap[k]["name"],
+                            "from_sign": prev_snap[k]["sign"],
+                            "to_sign": snap[k]["sign"],
+                        })
 
             for k in retro_track_keys:
                 was_r = prev_snap[k]["retrograde"]
                 is_r = snap[k]["retrograde"]
+                eph_key = PLANET_META[k]["eph_key"]
+
                 if not was_r and is_r:
+                    exact_start = self.find_station_time(eph_key, prev_dt, curr_dt)
+                    lon, _ = self.planet_position(eph_key, self._time_from_tr(exact_start))
+                    _, start_sign, _ = deg_to_sign(lon)
                     open_retro[k] = {
                         "planet": snap[k]["name"],
-                        "start": format_tr_date(d),
-                        "start_sign": snap[k]["sign"],
+                        "start_dt": exact_start,
+                        "start_sign": start_sign,
                     }
                 elif was_r and not is_r and k in open_retro:
                     win = open_retro.pop(k)
-                    win["end"] = format_tr_date(d)
-                    win["end_sign"] = snap[k]["sign"]
-                    retro_windows[k].append(win)
+                    exact_end = self.find_station_time(eph_key, prev_dt, curr_dt)
+                    lon, _ = self.planet_position(eph_key, self._time_from_tr(exact_end))
+                    _, end_sign, _ = deg_to_sign(lon)
+                    s_date = win["start_dt"].date()
+                    e_date = exact_end.date()
+                    retro_windows[k].append({
+                        "planet": win["planet"],
+                        "start_date": s_date.isoformat(),
+                        "end_date": e_date.isoformat(),
+                        "start": format_tr_date(s_date),
+                        "end": format_tr_date(e_date),
+                        "period": format_tr_period(s_date, e_date),
+                        "start_sign": win["start_sign"],
+                        "end_sign": end_sign,
+                    })
 
+            prev_dt = curr_dt
             prev_snap = snap
 
+        # Yıl sonunda devam eden retroların gerçek bitiş anını ileriye dönük bul
+        next_jan1_dt = datetime(year + 1, 1, 1, 0, 0, tzinfo=TR_TZ)
         for k, win in open_retro.items():
-            win["end"] = f"{year + 1} başına devir"
-            win["end_sign"] = prev_snap[k]["sign"]
-            retro_windows[k].append(win)
+            eph_key = PLANET_META[k]["eph_key"]
+            real_end = self._find_boundary_station(eph_key, next_jan1_dt, step_days=1)
+            if real_end is not None:
+                lon, _ = self.planet_position(eph_key, self._time_from_tr(real_end))
+                _, end_sign, _ = deg_to_sign(lon)
+                e_date = real_end.date()
+            else:
+                end_sign = prev_snap[k]["sign"]
+                e_date = end_d
+
+            s_date = win["start_dt"].date()
+            retro_windows[k].append({
+                "planet": win["planet"],
+                "start_date": s_date.isoformat(),
+                "end_date": e_date.isoformat(),
+                "start": format_tr_date(s_date),
+                "end": format_tr_date(e_date),
+                "period": format_tr_period(s_date, e_date),
+                "start_sign": win["start_sign"],
+                "end_sign": end_sign,
+            })
 
         lunations = self.find_lunations(start_d, end_d)
         eclipses = [e for e in lunations if e["is_eclipse"]]
         year_start_snap = self.snapshot(datetime(year, 1, 1, 12, 0, tzinfo=TR_TZ))
+        active_retros = {k: v for k, v in retro_windows.items() if v}
+        calendar_events = build_yearly_calendar_events(
+            year=year,
+            major_ingresses=major_ingresses,
+            eclipses=eclipses,
+            retro_windows=active_retros,
+        )
 
         return {
             "year": year,
@@ -474,16 +671,19 @@ class SkyEngine:
             },
             "major_ingresses": major_ingresses,
             "eclipses": eclipses,
-            "retrogrades": {
-                k: v for k, v in retro_windows.items() if v
-            },
+            "retrogrades": active_retros,
+            "calendar_events": calendar_events,
         }
 
 
 # ============================================================================
 # Gemini Çağrısı (hourly_summary.py ile aynı dayanıklı yedekleme deseni)
 # ============================================================================
-def call_gemini_structured(prompt: str, schema_cls):
+def call_gemini_structured(
+    prompt: str,
+    schema_cls,
+    required_event_ids: Optional[set[str]] = None,
+):
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY ortam değişkeni tanımlı değil.")
@@ -523,6 +723,19 @@ def call_gemini_structured(prompt: str, schema_cls):
                         f"{model_name} 12 burcu eksiksiz döndürmedi ({len(signs_list)} kayıt, {len(returned_ids)} benzersiz)."
                     )
 
+                if required_event_ids is not None:
+                    summaries = data.get("transit_summaries") or []
+                    returned_event_ids = {
+                        item["event_id"]
+                        for item in summaries
+                        if (item.get("summary") or "").strip()
+                    }
+                    missing = required_event_ids - returned_event_ids
+                    if missing:
+                        raise SchemaIncompleteError(
+                            f"{model_name} eksik takvim yorumu döndürdü: {sorted(missing)}"
+                        )
+
                 data["_model"] = model_name
                 return data
 
@@ -560,7 +773,7 @@ def build_weekly_prompt(sky_data: dict) -> str:
     sky_json = json.dumps(sky_data, ensure_ascii=False, indent=2)
     return f"""Sen Gezo uygulamasının modern, akıcı ve güvenilir astroloji editörüsün.
 
-Aşağıda NASA JPL (Skyfield) verileriyle hesaplanmış GERÇEK haftalık gökyüzü tablosu bulunuyor:
+Aşağıda NASA JPL (Skyfield) verileriyle Türkiye saatine (UTC+3) göre hesaplanmış GERÇEK haftalık gökyüzü tablosu bulunuyor:
 {sky_json}
 
 GÖREVİN:
@@ -568,12 +781,13 @@ Bu gerçek gökyüzü verisine dayanarak {sky_data['week_label']} haftası için
 
 KESİN KURALLAR:
 1. SADECE yukarıdaki JSON'da yer alan gökyüzü olaylarına, tarihlerine, retrolara ve burç konumlarına dayan. Veride olmayan bir tutulma, retro veya tarih ASLA UYDURMA.
-2. Dil ve ton: Günlük hayata dokunan, klişeden uzak, sade, akıcı ve modern Türkçe kullan.
-3. Sorumluluk sınırı: Eğlence ve genel eğilim tonunda kal. Kesin tıbbi tanı/tedavi, yatırım/finansal emir veya hukuki karar telkini ("imza atma, hisse alma, ayrıl" gibi kesin emirler) YAZMA; bunun yerine "acele kararları gözden geçirmek iyi olabilir" gibi dengeli ifadeler kullan.
-4. `notable_events` alanında yalnızca gerçekten dikkat çeken olayları (Dolunay/Yeniay, retro başlangıç/bitiş, önemli gezegen geçişi veya keskin açı) öne çıkar.
-5. `signs` dizisinde şu 12 burcun TAMAMI eksiksiz ve birer kez yer almalıdır:
+2. Tüm tarihler ve saatler Türkiye saatine (UTC+3) göre kesindir. `notable_events` içindeki `date_label` alanına JSON'daki `date_tr` değerini BİREBİR yaz, tarihi asla kaydırma.
+3. Dil ve ton: Günlük hayata dokunan, klişeden uzak, sade, akıcı ve modern Türkçe kullan. Retro başlıklarını doğal yaz (örn: "Mars Retrosu (Başak)").
+4. Sorumluluk sınırı: Eğlence ve genel eğilim tonunda kal. Kesin tıbbi tanı/tedavi, yatırım/finansal emir veya hukuki karar telkini ("imza atma, hisse alma, ayrıl" gibi kesin emirler) YAZMA; bunun yerine "acele kararları gözden geçirmek iyi olabilir" gibi dengeli ifadeler kullan.
+5. `notable_events` alanında yalnızca gerçekten dikkat çeken olayları (Dolunay/Yeniay, retro başlangıç/bitiş, önemli gezegen geçişi veya keskin açı) öne çıkar.
+6. `signs` dizisinde şu 12 burcun TAMAMI eksiksiz ve birer kez yer almalıdır:
    koc, boga, ikizler, yengec, aslan, basak, terazi, akrep, yay, oglak, kova, balik.
-6. Her burç metni hem Güneş hem Yükselen burç olarak okunabilecek doğal bir üslupta yazılmalı; her burcun yorumu birbirinden özgün olmalı, kopyala-yapıştır kalıplar tekrar edilmemeli.
+7. Her burç metni hem Güneş hem Yükselen burç olarak okunabilecek doğal bir üslupta yazılmalı; her burcun yorumu birbirinden özgün olmalı, kopyala-yapıştır kalıplar tekrar edilmemeli.
 """
 
 
@@ -582,20 +796,20 @@ def build_yearly_prompt(sky_data: dict) -> str:
     year = sky_data["year"]
     return f"""Sen Gezo uygulamasının modern, derinlikli ve güvenilir astroloji editörüsün.
 
-Aşağıda NASA JPL (Skyfield) verileriyle hesaplanmış {year} yılının GERÇEK büyük gökyüzü hareketleri (yavaş gezegen geçişleri, tutulmalar ve retro dönemleri) bulunuyor:
+Aşağıda NASA JPL (Skyfield) verileriyle Türkiye saatine (UTC+3) göre hesaplanmış {year} yılının GERÇEK büyük gökyüzü hareketleri (yavaş gezegen geçişleri, tutulmalar, retro dönemleri ve kesin takvim listesi) bulunuyor:
 {sky_json}
 
 GÖREVİN:
 Bu gerçek gökyüzü takvimine dayanarak "{year}'de Burçları Neler Bekliyor?" yıllık rehberini Türkçe olarak hazırla.
 
 KESİN KURALLAR:
-1. SADECE yukarıdaki JSON'da yer alan tutulma tarihleri, gezegen geçişleri ve retro dönemlerine dayan. Veride olmayan hiçbir astronomik tarih veya geçişi UYDURMA.
+1. SADECE yukarıdaki JSON'da yer alan tutulma tarihleri, gezegen geçişleri ve retro dönemlerine dayan. Veride olmayan hiçbir astronomik tarih, retro veya geçişi UYDURMA.
 2. Dil ve ton: Merak uyandıran ama abartısız, somut, modern ve akıcı Türkçe kullan.
 3. Sorumluluk sınırı: Eğlence ve genel eğilim tonunda kal. Tıbbi, hukuki veya kesin finansal yönlendirme yapma.
-4. `major_transits` listesinde {year} yılının en büyük 4-6 gökyüzü dönüm noktasını herkesin anlayacağı sade dille özetle.
+4. `transit_summaries` dizisinde yukarıdaki `calendar_events` listesinde yer alan HER BİR `event_id` için (birebir aynı `event_id` ile) 2 cümlelik sade ve özgün etki açıklaması yaz. Hiçbir `event_id` atlanmamalıdır.
 5. `signs` dizisinde şu 12 burcun TAMAMI eksiksiz ve birer kez yer almalıdır:
    koc, boga, ikizler, yengec, aslan, basak, terazi, akrep, yay, oglak, kova, balik.
-6. Her burcun `key_periods` maddelerinde yukarıdaki takvimle tutarlı dönemlere (ay/mevsim) referans ver; metin hem Güneş hem Yükselen burç okuyucusuna hitap etsin.
+6. Her burcun `key_periods` maddelerinde ve metinlerinde yalnızca `calendar_events` takvimiyle tutarlı dönemlere (ay/mevsim) referans ver; metin hem Güneş hem Yükselen burç okuyucusuna hitap etsin.
 """
 
 
@@ -648,8 +862,30 @@ def generate_yearly(engine: SkyEngine, year: int) -> str:
     print(f"🔭 {year} yıllık gökyüzü haritası hesaplanıyor (365 gün)...")
 
     sky_data = engine.scan_yearly(year)
+    calendar_events = sky_data["calendar_events"]
+    required_ids = {ev["event_id"] for ev in calendar_events}
+
     prompt = build_yearly_prompt(sky_data)
-    ai_data = call_gemini_structured(prompt, YearlyAstrologyResponse)
+    ai_data = call_gemini_structured(
+        prompt,
+        YearlyAstrologyResponse,
+        required_event_ids=required_ids,
+    )
+
+    summary_by_id = {
+        item["event_id"]: item["summary"].strip()
+        for item in ai_data["transit_summaries"]
+    }
+
+    # Tarih ve başlık %100 Skyfield'dan; açıklama Gemini'den gelir
+    major_transits = [
+        {
+            "period": ev["period"],
+            "title": ev["title"],
+            "summary": summary_by_id[ev["event_id"]],
+        }
+        for ev in calendar_events
+    ]
 
     payload = {
         "schema_version": 1,
@@ -659,7 +895,7 @@ def generate_yearly(engine: SkyEngine, year: int) -> str:
         "headline": ai_data["year_headline"],
         "overview": ai_data["year_overview"],
         "eclipses": sky_data["eclipses"],
-        "major_transits": ai_data["major_transits"],
+        "major_transits": major_transits,
         "signs": signs_list_to_map(ai_data["signs"]),
         "disclaimer": "Astroloji içerikleri eğlence ve genel farkındalık amaçlıdır; tıbbi, hukuki veya finansal tavsiye niteliği taşımaz.",
     }
